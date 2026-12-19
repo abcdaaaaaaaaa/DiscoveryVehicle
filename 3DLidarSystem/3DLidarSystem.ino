@@ -11,7 +11,7 @@ int in3 = 18;
 int in4 = 5;
 
 int servoPin = 32;
-int servoX = 90;
+int servoX = 180;
 
 int steps[8][4] = {
   {1,0,0,0},
@@ -31,12 +31,9 @@ TFLI2C tflI2C;
 
 int Angle[24];
 int Green[24];
-int Temp;
+int Temp = 0;
 
-int lidcontrol = 0;
-
-int16_t tfAddr = TFL_DEF_ADR;
-uint16_t tfFrame = TFL_DEF_FPS;
+uint8_t tfAddr = TFL_DEF_ADR;
 
 int16_t tfDist = 0;
 int16_t tfFlux = 0;
@@ -47,7 +44,7 @@ static const char* horizontalKey = "DKH2JAX5CLOA7D83";
 
 const char* ssid = "REPLACE_WITH_YOUR_SSID";
 const char* password = "REPLACE_WITH_YOUR_PASSWORD";
-const char* serverName = "https://lidar.uzay.info/datareceiver.php";
+const char* serverName = "https://lidar.iotdatas.net/datareceiver.php";
 
 void setup() {
   Serial.begin(115200);
@@ -65,19 +62,18 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
 
-  while (WiFi.status() != WL_CONNECTED) delay(500);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println("");
+  Serial.println(WiFi.localIP());
 }
 
 void loop() {
 
-  lidcontrol = 0;
-
-  if (tflI2C.getData(tfDist, tfFlux, tfTemp, tfAddr)) {
-    Temp = tfTemp / 100 + 20;
-    lidcontrol = 1;
-  }
-
-  if (!lidcontrol) return;
+  int measured = 0;
 
   for (int section = 0; section < 24; section++) {
 
@@ -87,16 +83,7 @@ void loop() {
       delayMicroseconds(1500);
     }
 
-    if (tflI2C.getData(tfDist, tfFlux, tfTemp, tfAddr)) {
-      tfFlux = int16_t(tfFlux + 10000);
-      tfDist = int16_t(tfDist + 1000);
-
-      Angle[section] = tfDist;
-      Green[section] = tfFlux;
-    } else {
-      lidcontrol = 0;
-      break;
-    }
+    if (readSection(section)) measured++;
   }
 
   for (int i = 0; i < 4104; i++) {
@@ -105,27 +92,50 @@ void loop() {
     delayMicroseconds(800);
   }
 
+  if (measured > 0) sendData();
+  else Serial.println("No lidar reading");
+
   servoX = (servoX == 180) ? 90 : 180;
   scanServo.write(servoX);
+  delay(500);
+}
 
-  if (!lidcontrol) return;
+bool readSection(int section) {
 
-  sendData();
+  for (int attempt = 0; attempt < 5; attempt++) {
+
+    if (tflI2C.getData(tfDist, tfFlux, tfTemp, tfAddr)) {
+      Angle[section] = int(tfDist) + 1000;
+      Green[section] = int(uint16_t(tfFlux)) + 10000;
+      Temp = tfTemp / 100 + 20;
+      return true;
+    }
+
+    delay(10);
+  }
+
+  Angle[section] = 0;
+  Green[section] = 0;
+  return false;
 }
 
 void sendData() {
 
   const char* key = (servoX == 180) ? verticalKey : horizontalKey;
 
+  char part[32];
   String httpRequestData = "api_key=" + String(key);
 
   for (int i = 0; i < 22; i++) {
-    httpRequestData += "&field" + String(i + 1) + "=" + String(Green[i]) + String(Angle[i]);
+    snprintf(part, sizeof(part), "%05d%04d", Green[i], Angle[i]);
+    httpRequestData += "&field" + String(i + 1) + "=" + String(part);
   }
 
-  httpRequestData += "&field23=" + String(Green[22]) + String(Green[23]);
-  httpRequestData += "&field24=" + String(Angle[22]) + String(Angle[23]);
-  httpRequestData += "&field25=" + String(Temp);
+  snprintf(part, sizeof(part), "%05d%05d", Green[22], Green[23]);
+  httpRequestData += "&field23=" + String(part);
+
+  snprintf(part, sizeof(part), "%04d%04d%02d", Angle[22], Angle[23], Temp);
+  httpRequestData += "&field24=" + String(part);
 
   postData(httpRequestData);
 }
@@ -136,11 +146,14 @@ void postData(String httpRequestData) {
   if (client) {
     client->setInsecure();
 
-    HTTPClient http;
-    if (http.begin(*client, serverName)) {
-      http.addHeader("Content-Type", "application/x-www-form-urlencoded");
-      http.POST(httpRequestData);
-      http.end();
+    {
+      HTTPClient http;
+      if (http.begin(*client, serverName)) {
+        http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+        int code = http.POST(httpRequestData);
+        Serial.println(code);
+        http.end();
+      }
     }
 
     delete client;
